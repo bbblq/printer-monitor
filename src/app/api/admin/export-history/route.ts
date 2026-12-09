@@ -1,10 +1,13 @@
 import { NextResponse } from 'next/server';
 import db from '@/lib/db';
 import { printerDisplayNameSql } from '@/lib/printerName';
+import { requireAdmin } from '@/lib/auth';
 
-export async function GET() {
+export async function GET(request: Request) {
+    const unauthorized = requireAdmin(request);
+    if (unauthorized) return unauthorized;
+
     try {
-        // detailed query joining printers and history
         const history = db.prepare(`
             SELECT 
                 h.id,
@@ -28,11 +31,11 @@ export async function GET() {
         return new NextResponse(JSON.stringify(history, null, 2), {
             headers: {
                 'Content-Type': 'application/json',
-                'Content-Disposition': `attachment; filename="consumables_history_${new Date().toISOString().split('T')[0]}.json"`
-            }
+                'Content-Disposition': `attachment; filename="consumables_history_${new Date().toISOString().split('T')[0]}.json"`,
+            },
         });
     } catch (error: unknown) {
-        const message = error instanceof Error ? error.message : 'Export failed';
+        const message = error instanceof Error ? error.message : '导出失败';
         return NextResponse.json({ error: message }, { status: 500 });
     }
 }

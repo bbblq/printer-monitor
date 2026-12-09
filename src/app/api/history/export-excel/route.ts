@@ -3,28 +3,47 @@ import { NextResponse } from 'next/server';
 import { normalizeColorName } from '@/lib/color';
 import db from '@/lib/db';
 import { printerDisplayNameSql } from '@/lib/printerName';
+import { getBeijingMonthRangeUtc, getBeijingYearRangeUtc, parseDbUtcTimestamp } from '@/lib/time';
+
+type ExportHistoryRow = {
+    id: number;
+    printer_id: number;
+    printer_name: string | null;
+    printer_ip: string | null;
+    brand: string | null;
+    model: string | null;
+    location: string | null;
+    color: string;
+    source: string;
+    remark: string | null;
+    replaced_at: string | null;
+    recorded_at: string | null;
+};
 
 export async function GET(request: Request) {
     try {
         const { searchParams } = new URL(request.url);
-        const year = searchParams.get('year');
-        const month = searchParams.get('month');
+        const yearParam = searchParams.get('year');
+        const monthParam = searchParams.get('month');
 
         let dateFilter = '';
         const params: string[] = [];
 
-        if (year && month) {
-            const startDate = `${year}-${month.padStart(2, '0')}-01`;
-            const nextMonth = parseInt(month) === 12 ? 1 : parseInt(month) + 1;
-            const nextYear = parseInt(month) === 12 ? parseInt(year) + 1 : parseInt(year);
-            const endDate = `${nextYear}-${nextMonth.toString().padStart(2, '0')}-01`;
-            dateFilter = 'WHERE COALESCE(h.replaced_at, h.recorded_at) >= ? AND COALESCE(h.replaced_at, h.recorded_at) < ?';
-            params.push(startDate, endDate);
-        } else if (year) {
-            const startDate = `${year}-01-01`;
-            const endDate = `${parseInt(year) + 1}-01-01`;
-            dateFilter = 'WHERE COALESCE(h.replaced_at, h.recorded_at) >= ? AND COALESCE(h.replaced_at, h.recorded_at) < ?';
-            params.push(startDate, endDate);
+        if (yearParam && monthParam) {
+            const yearNum = parseInt(yearParam, 10);
+            const monthNum = parseInt(monthParam, 10);
+            if (Number.isFinite(yearNum) && Number.isFinite(monthNum) && monthNum >= 1 && monthNum <= 12) {
+                const range = getBeijingMonthRangeUtc(yearNum, monthNum);
+                dateFilter = 'WHERE COALESCE(h.replaced_at, h.recorded_at) >= ? AND COALESCE(h.replaced_at, h.recorded_at) < ?';
+                params.push(range.start, range.end);
+            }
+        } else if (yearParam) {
+            const yearNum = parseInt(yearParam, 10);
+            if (Number.isFinite(yearNum)) {
+                const range = getBeijingYearRangeUtc(yearNum);
+                dateFilter = 'WHERE COALESCE(h.replaced_at, h.recorded_at) >= ? AND COALESCE(h.replaced_at, h.recorded_at) < ?';
+                params.push(range.start, range.end);
+            }
         }
 
         const history = db.prepare(`
@@ -45,14 +64,14 @@ export async function GET(request: Request) {
             LEFT JOIN printers p ON h.printer_id = p.id
             ${dateFilter}
             ORDER BY COALESCE(h.replaced_at, h.recorded_at) DESC
-        `).all(...params) as any[];
+        `).all(...params) as ExportHistoryRow[];
 
         const workbook = new ExcelJS.Workbook();
         workbook.creator = 'Printer Monitor';
         workbook.created = new Date();
 
         const sheet = workbook.addWorksheet('耗材更换记录', {
-            views: [{ state: 'frozen', ySplit: 1 }]
+            views: [{ state: 'frozen', ySplit: 1 }],
         });
 
         sheet.columns = [
@@ -68,15 +87,13 @@ export async function GET(request: Request) {
             { header: '备注', key: 'remark', width: 30 },
         ];
 
-        // 显式声明中文字体，避免 WPS/Excel 默认字体不支持 CJK 导致乱码
-        // 多字体回退：微软雅黑 → 苹方 → 宋体 → 任何含 CJK 的字体
         const cjkFont = { name: 'Microsoft YaHei', size: 11 };
 
         sheet.getRow(1).font = { bold: true, color: { argb: 'FFFFFFFF' }, name: 'Microsoft YaHei', size: 11 };
         sheet.getRow(1).fill = {
             type: 'pattern',
             pattern: 'solid',
-            fgColor: { argb: 'FF1E40AF' }
+            fgColor: { argb: 'FF1E40AF' },
         };
         sheet.getRow(1).alignment = { vertical: 'middle', horizontal: 'center' };
         sheet.getRow(1).height = 24;
@@ -96,7 +113,7 @@ export async function GET(request: Request) {
                 printer_ip: row.printer_ip || '',
                 color: colorName,
                 source,
-                remark: row.remark || ''
+                remark: row.remark || '',
             });
         });
 
@@ -125,7 +142,7 @@ export async function GET(request: Request) {
         });
 
         const buffer = await workbook.xlsx.writeBuffer();
-        const fileName = buildFileName(year, month);
+        const fileName = buildFileName(yearParam, monthParam);
         const asciiName = fileName.replace(/[^\x20-\x7E]/g, '_');
         const encodedName = encodeURIComponent(fileName);
 
@@ -133,18 +150,18 @@ export async function GET(request: Request) {
             headers: {
                 'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
                 'Content-Disposition': `attachment; filename="${asciiName}"; filename*=UTF-8''${encodedName}`,
-            }
+            },
         });
     } catch (error: unknown) {
         console.error('[ExportExcel] Error:', error);
         const message = error instanceof Error ? error.message : 'Export failed';
-        return NextResponse.json({ error: message, stack: error instanceof Error ? error.stack : null }, { status: 500 });
+        return NextResponse.json({ error: message }, { status: 500 });
     }
 }
 
 function buildFileName(year: string | null, month: string | null): string {
     if (year && month) {
-        return `耗材更换记录_${year}年${parseInt(month)}月.xlsx`;
+        return `耗材更换记录_${year}年${parseInt(month, 10)}月.xlsx`;
     }
     if (year) {
         return `耗材更换记录_${year}年.xlsx`;
@@ -154,26 +171,19 @@ function buildFileName(year: string | null, month: string | null): string {
 
 function formatExcelDate(value: string): string {
     if (!value) return '';
-    try {
-        let utcDate: Date;
-        if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(value)) {
-            utcDate = new Date(value.replace(' ', 'T') + 'Z');
-        } else {
-            utcDate = new Date(value.endsWith('Z') ? value : value + ' UTC');
-        }
-        if (isNaN(utcDate.getTime())) return value;
-        return new Intl.DateTimeFormat('zh-CN', {
-            year: 'numeric',
-            month: '2-digit',
-            day: '2-digit',
-            hour: '2-digit',
-            minute: '2-digit',
-            hour12: false,
-            timeZone: 'Asia/Shanghai'
-        }).format(utcDate).replace(/\//g, '-');
-    } catch {
-        return value;
-    }
+    const utcDate = parseDbUtcTimestamp(value);
+    if (!utcDate) return value;
+    return new Intl.DateTimeFormat('zh-CN', {
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: false,
+        timeZone: 'Asia/Shanghai',
+    })
+        .format(utcDate)
+        .replace(/\//g, '-');
 }
 
 function colorBgMap(name: string | null | undefined): string | null {

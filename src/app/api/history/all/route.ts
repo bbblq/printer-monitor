@@ -1,32 +1,33 @@
 import { NextResponse } from 'next/server';
 import db from '@/lib/db';
 import { printerDisplayNameSql } from '@/lib/printerName';
+import { getBeijingMonthRangeUtc, getBeijingYearRangeUtc } from '@/lib/time';
 
 export async function GET(request: Request) {
     const { searchParams } = new URL(request.url);
-    const year = searchParams.get('year');
-    const month = searchParams.get('month');
+    const yearParam = searchParams.get('year');
+    const monthParam = searchParams.get('month');
 
     let dateFilter = '';
     const params: string[] = [];
 
-    if (year && month) {
-        // Filter by specific month
-        const startDate = `${year}-${month.padStart(2, '0')}-01`;
-        const nextMonth = parseInt(month) === 12 ? 1 : parseInt(month) + 1;
-        const nextYear = parseInt(month) === 12 ? parseInt(year) + 1 : parseInt(year);
-        const endDate = `${nextYear}-${nextMonth.toString().padStart(2, '0')}-01`;
-        dateFilter = 'WHERE COALESCE(h.replaced_at, h.recorded_at) >= ? AND COALESCE(h.replaced_at, h.recorded_at) < ?';
-        params.push(startDate, endDate);
-    } else if (year) {
-        // Filter by whole year
-        const startDate = `${year}-01-01`;
-        const endDate = `${parseInt(year) + 1}-01-01`;
-        dateFilter = 'WHERE COALESCE(h.replaced_at, h.recorded_at) >= ? AND COALESCE(h.replaced_at, h.recorded_at) < ?';
-        params.push(startDate, endDate);
+    if (yearParam && monthParam) {
+        const yearNum = parseInt(yearParam, 10);
+        const monthNum = parseInt(monthParam, 10);
+        if (Number.isFinite(yearNum) && Number.isFinite(monthNum) && monthNum >= 1 && monthNum <= 12) {
+            const range = getBeijingMonthRangeUtc(yearNum, monthNum);
+            dateFilter = 'WHERE COALESCE(h.replaced_at, h.recorded_at) >= ? AND COALESCE(h.replaced_at, h.recorded_at) < ?';
+            params.push(range.start, range.end);
+        }
+    } else if (yearParam) {
+        const yearNum = parseInt(yearParam, 10);
+        if (Number.isFinite(yearNum)) {
+            const range = getBeijingYearRangeUtc(yearNum);
+            dateFilter = 'WHERE COALESCE(h.replaced_at, h.recorded_at) >= ? AND COALESCE(h.replaced_at, h.recorded_at) < ?';
+            params.push(range.start, range.end);
+        }
     }
 
-    // Get all replacement history with printer info
     const history = db.prepare(`
         SELECT 
             h.*,

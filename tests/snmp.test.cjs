@@ -1,69 +1,218 @@
-// Regression test for ricoh binary-state supplies (MPC 3054, etc.).// Mirrors the parser in src/lib/snmp.ts so we can validate behavior without booting the full module.
+// 回归测试：覆盖理光/佳能/惠普耗材分类、二元状态归一化、多色机 0% 区分及中文编码解码
 const assert = require('node:assert/strict');
 
-function classify(desc) {
+const utf8Decoder = new TextDecoder('utf-8', { fatal: true });
+const gb18030Decoder = new TextDecoder('gb18030');
+
+function decodeSnmpValue(value) {
+  if (value == null) return '';
+  if (Buffer.isBuffer(value)) {
+    const end = value.indexOf(0);
+    const sliced = end >= 0 ? value.subarray(0, end) : value;
+    try {
+      return utf8Decoder.decode(sliced).trim();
+    } catch {
+      return gb18030Decoder.decode(sliced).trim();
+    }
+  }
+  return String(value).trim();
+}
+
+function classifySupply(desc, supplyTypeCode, supplyClass) {
   const lower = desc.toLowerCase();
-  if (lower.includes('waste') || lower.includes('A')) return 'waste';
-  if (lower.includes('toner') || lower.includes('A') || lower.includes('cartridge') ||
-      lower.includes('black') || lower.includes('cyan') || lower.includes('magenta') || lower.includes('yellow')) return 'toner';
+  if (
+    supplyClass === 4 ||
+    supplyTypeCode === 4 ||
+    supplyTypeCode === 8 ||
+    supplyTypeCode === 14 ||
+    lower.includes('waste') ||
+    desc.includes('废弃') ||
+    desc.includes('废碳粉') ||
+    desc.includes('废粉') ||
+    desc.includes('废墨')
+  ) {
+    return 'waste';
+  }
+  if (
+    supplyTypeCode === 9 ||
+    supplyTypeCode === 10 ||
+    supplyTypeCode === 15 ||
+    supplyTypeCode === 18 ||
+    supplyTypeCode === 20 ||
+    lower.includes('drum') ||
+    lower.includes('imaging') ||
+    lower.includes('fuser') ||
+    lower.includes('transfer') ||
+    desc.includes('感光鼓') ||
+    desc.includes('成像') ||
+    desc.includes('定影')
+  ) {
+    return 'other';
+  }
+  if (
+    supplyTypeCode === 3 ||
+    supplyTypeCode === 5 ||
+    supplyTypeCode === 6 ||
+    supplyTypeCode === 21 ||
+    lower.includes('toner') ||
+    lower.includes('cartridge') ||
+    lower.includes('black') ||
+    lower.includes('cyan') ||
+    lower.includes('magenta') ||
+    lower.includes('yellow') ||
+    desc.includes('碳粉') ||
+    desc.includes('黑') ||
+    desc.includes('青') ||
+    desc.includes('品红') ||
+    desc.includes('黄')
+  ) {
+    return 'toner';
+  }
   return 'other';
 }
 
-function parseRow(row, rule) {
+function normalizeStandardRow(row, rule, errorFlags = { hasNoTonerError: false }) {
   const originalLevel = row.level;
-  let level = row.level;
-  let max = row.max;
+  const originalMax = row.max;
+  const type = classifySupply(row.desc, row.supplyTypeCode, row.supplyClass);
+
+  const forceNoToner = rule?.quirks?.force_level_on_error?.no_toner;
+  const forceLowToner = rule?.quirks?.force_level_on_error?.low_toner;
+  const invMap = rule?.quirks?.invalid_value_mapping;
+
   let percent = 0;
-  if (level === -3) percent = 100;
-  else if (level === -2 || max === -2) percent = 50;
-  else if (level === -1) percent = 0;
-  else if (max > 0 && level >= 0) percent = Math.round((level / max) * 100);
-  else if (max <= 0 && level > 0 && level <= 100) percent = level;
-  if (percent < 0) percent = 0;
-  if (percent > 100) percent = 100;
-  const type = classify(row.desc);
-  const isRicoh = rule && rule.brand && rule.brand.toLowerCase() === 'ricoh';
-  const isBinary = originalLevel === -3 || (isRicoh && type === 'toner' && originalLevel === 0 && max > 0);
-  return { color: row.desc, level, max, percent, type, isBinary };
+  let level = originalLevel;
+  let max = originalMax;
+  let isBinary = false;
+
+  if (
+    type === 'toner' &&
+    forceNoToner !== undefined &&
+    forceLowToner !== undefined &&
+    (originalLevel === -2 || originalLevel === -3)
+  ) {
+    percent = errorFlags.hasNoTonerError ? forceNoToner : forceLowToner;
+    level = percent;
+    max = 100;
+    isBinary = true;
+  } else if (originalLevel === -3) {
+    percent = invMap?.some_remaining ?? 100;
+    level = percent;
+    max = 100;
+    isBinary = true;
+  } else if (originalLevel === -2 || originalMax === -2) {
+    percent = invMap?.unknown ?? 50;
+    level = percent;
+    max = 100;
+  } else if (originalLevel === -1) {
+    percent = invMap?.other ?? 0;
+    level = percent;
+    max = 100;
+  } else if (originalMax > 0 && originalLevel >= 0) {
+    percent = Math.round((originalLevel / originalMax) * 100);
+  }
+
+  percent = Math.max(0, Math.min(100, percent));
+  if (max <= 0) {
+    level = percent;
+    max = 100;
+  }
+
+  const isRicoh = rule?.brand?.toLowerCase() === 'ricoh';
+  if (isRicoh && type === 'toner' && originalLevel === 0 && originalMax > 0) {
+    isBinary = true;
+  }
+
+  return { color: row.desc, level, max, percent, type, isBinary, rawLevel: originalLevel };
+}
+
+function finalizeSupplies(supplies) {
+  const toners = supplies.filter((s) => s.type === 'toner');
+  const hasIntermediate = toners.some((s) => !s.isBinary && s.percent > 0 && s.percent < 100);
+  if (hasIntermediate) {
+    for (const s of toners) {
+      if (s.rawLevel === 0) s.isBinary = false;
+    }
+  }
+  return supplies;
 }
 
 function test(name, fn) {
-  try { fn(); console.log('ok  -', name); }
-  catch (e) { console.error('FAIL -', name); console.error(e); process.exitCode = 1; }
+  try {
+    fn();
+    console.log('ok  -', name);
+  } catch (e) {
+    console.error('FAIL -', name);
+    console.error(e);
+    process.exitCode = 1;
+  }
 }
 
-const ricoh = { brand: 'ricoh' };
-  const canon = { brand: 'canon' };
+const ricoh = {
+  brand: 'ricoh',
+  quirks: { invalid_value_mapping: { some_remaining: 100, unknown: 50, other: 0 } },
+};
+const canonLbp = {
+  brand: 'canon',
+  quirks: { force_level_on_error: { no_toner: 0, low_toner: 100 } },
+};
 
-test('Ricoh toner at 0% is binary exhausted (matches MPC 3054 raw data)', () => {
-  const out = parseRow({ desc: 'cartridge', level: 0, max: 100 }, ricoh);
-  assert.equal(out.isBinary, true);
-  assert.equal(out.percent, 0);
-  assert.equal(out.type, 'toner');
-});
-
-test('Non-Ricoh toner at 0% stays percentage (no false positive)', () => {
-  const out = parseRow({ desc: 'Black Toner', level: 0, max: 100 }, canon);
-  assert.equal(out.isBinary, false);
-  assert.equal(out.percent, 0);
-});
-
-test('Ricoh -3 means binary some_remaining', () => {
-  const out = parseRow({ desc: 'Toner', level: -3, max: 100 }, ricoh);
+test('Ricoh -3 is normalized to level=100, max=100, isBinary=true (fixes -3% bug)', () => {
+  const out = normalizeStandardRow({ desc: 'Black Toner', level: -3, max: 100 }, ricoh);
   assert.equal(out.isBinary, true);
   assert.equal(out.percent, 100);
+  assert.equal(out.level, 100);
+  assert.equal(out.max, 100);
 });
 
-test('Ricoh -2 stays non-binary unknown', () => {
-  const out = parseRow({ desc: 'Toner', level: -2, max: 100 }, ricoh);
+test('Ricoh mono toner at 0% is binary exhausted (MPC 3054)', () => {
+  const rows = finalizeSupplies([normalizeStandardRow({ desc: 'cartridge', level: 0, max: 100 }, ricoh)]);
+  assert.equal(rows[0].isBinary, true);
+  assert.equal(rows[0].percent, 0);
+  assert.equal(rows[0].type, 'toner');
+});
+
+test('Ricoh color printer with 0% on one toner keeps percentage mode when others have exact %', () => {
+  const rows = finalizeSupplies([
+    normalizeStandardRow({ desc: 'Cyan Toner', level: 60, max: 100 }, ricoh),
+    normalizeStandardRow({ desc: 'Black Toner', level: 0, max: 100 }, ricoh),
+  ]);
+  assert.equal(rows[0].isBinary, false);
+  assert.equal(rows[1].isBinary, false);
+  assert.equal(rows[1].percent, 0);
+});
+
+test('Canon LBP6300n -2 without noToner error becomes 100% binary normal', () => {
+  const out = normalizeStandardRow(
+    { desc: 'Cartridge for LBP6300', level: -2, max: 100 },
+    canonLbp,
+    { hasNoTonerError: false }
+  );
+  assert.equal(out.isBinary, true);
+  assert.equal(out.percent, 100);
+  assert.equal(out.level, 100);
+});
+
+test('Canon LBP621CW real percentages are preserved and not forced to 100', () => {
+  const out = normalizeStandardRow(
+    { desc: 'Cyan Cartridge 054', level: 42, max: 100 },
+    canonLbp,
+    { hasNoTonerError: false }
+  );
   assert.equal(out.isBinary, false);
-  assert.equal(out.percent, 50);
+  assert.equal(out.percent, 42);
 });
 
-test('Ricoh toner with positive level is not binary', () => {
-  const out = parseRow({ desc: 'Toner', level: 80, max: 100 }, ricoh);
-  assert.equal(out.isBinary, false);
-  assert.equal(out.percent, 80);
+test('Drum / Imaging Unit is classified as other, not toner', () => {
+  assert.equal(classifySupply('Black Drum Cartridge', 9, 3), 'other');
+  assert.equal(classifySupply('Imaging Unit', undefined, 3), 'other');
+  assert.equal(classifySupply('废弃碳粉瓶', undefined, 4), 'waste');
 });
 
-console.log('done');
+test('GB18030 Chinese SNMP string buffer decodes cleanly without mojibake', () => {
+  // "黑色碳粉" in GBK: BA DA C9 AB CC BC B7 DB
+  const gbkBuf = Buffer.from([0xba, 0xda, 0xc9, 0xab, 0xcc, 0xbc, 0xb7, 0xdb, 0x00]);
+  assert.equal(decodeSnmpValue(gbkBuf), '黑色碳粉');
+});
+
+console.log('all tests done');

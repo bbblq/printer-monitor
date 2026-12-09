@@ -1,17 +1,20 @@
 import { NextResponse } from 'next/server';
-import { getSetting } from '@/lib/printerService';
+import { attachAdminSessionCookie, getAdminPassword } from '@/lib/auth';
 
 export async function POST(req: Request) {
     try {
-        const { password } = await req.json();
-        const storedPassword = getSetting('admin_password') || 'admin'; // Fallback to 'admin'
+        const { password } = (await req.json()) as { password?: string };
+        const storedPassword = getAdminPassword();
 
-        if (password === storedPassword) {
-            return NextResponse.json({ success: true });
-        } else {
-            return NextResponse.json({ success: false, error: 'Incorrect password' }, { status: 401 });
+        if (typeof password === 'string' && password === storedPassword) {
+            const response = NextResponse.json({ success: true });
+            attachAdminSessionCookie(response, req, storedPassword);
+            return response;
         }
-    } catch (e: any) {
-        return NextResponse.json({ success: false, error: e.message }, { status: 500 });
+
+        return NextResponse.json({ success: false, error: '密码错误，请重试' }, { status: 401 });
+    } catch (e: unknown) {
+        const message = e instanceof Error ? e.message : '登录失败';
+        return NextResponse.json({ success: false, error: message }, { status: 500 });
     }
 }

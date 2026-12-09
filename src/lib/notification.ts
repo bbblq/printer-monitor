@@ -1,10 +1,9 @@
-
 import db from './db';
 import { formatBeijingDateTime } from './time';
 
 // ==================== 飞书 ====================
 
-interface FeishuConfig {
+export interface FeishuConfig {
     webhookUrl: string;
     enabled: boolean;
     notifyLow: boolean;
@@ -14,9 +13,17 @@ interface FeishuConfig {
     footerUrl: string;
 }
 
+export interface NotificationSendOptions {
+    webhookUrlOverride?: string;
+    footerUrlOverride?: string;
+    forceSend?: boolean;
+}
+
 export function getFeishuConfig(): FeishuConfig {
-    const settings = db.prepare("SELECT key, value FROM settings WHERE key LIKE 'feishu_%'").all() as { key: string, value: string }[];
-    const config: any = {};
+    const settings = db
+        .prepare("SELECT key, value FROM settings WHERE key LIKE 'feishu_%'")
+        .all() as { key: string; value: string }[];
+    const config: Record<string, string> = {};
     for (const s of settings) {
         config[s.key] = s.value;
     }
@@ -27,36 +34,45 @@ export function getFeishuConfig(): FeishuConfig {
         notifyReplacement: config.feishu_notify_replacement !== '0',
         notifyDaily: config.feishu_notify_daily === '1',
         dailyTime: config.feishu_daily_time || '09:00',
-        footerUrl: config.feishu_footer_url || ''
+        footerUrl: config.feishu_footer_url || '',
     };
 }
 
-export async function sendFeishuCard(title: string, markdownContent: string, color: 'blue' | 'red' | 'orange' | 'green' = 'blue') {
+export async function sendFeishuCard(
+    title: string,
+    markdownContent: string,
+    color: 'blue' | 'red' | 'orange' | 'green' = 'blue',
+    options?: NotificationSendOptions
+): Promise<boolean> {
     const config = getFeishuConfig();
-    if (!config.enabled || !config.webhookUrl) {
+    const webhookUrl = options?.webhookUrlOverride?.trim() || config.webhookUrl;
+    const footerUrl =
+        options?.footerUrlOverride !== undefined ? options.footerUrlOverride.trim() : config.footerUrl;
+
+    if ((!config.enabled && !options?.forceSend) || !webhookUrl) {
         console.log('[Feishu] Disabled or no webhook URL');
         return false;
     }
 
     const timeStr = formatBeijingDateTime();
 
-    const elements: any[] = [
+    const elements: Array<Record<string, unknown>> = [
         {
             tag: 'div',
             text: {
                 tag: 'lark_md',
-                content: markdownContent
-            }
-        }
+                content: markdownContent,
+            },
+        },
     ];
 
-    if (config.footerUrl) {
+    if (footerUrl) {
         elements.push({
             tag: 'div',
             text: {
                 tag: 'lark_md',
-                content: `[🔗 View Dashboard](${config.footerUrl})`
-            }
+                content: `[🔗 查看监控看板](${footerUrl})`,
+            },
         });
     }
 
@@ -65,9 +81,9 @@ export async function sendFeishuCard(title: string, markdownContent: string, col
         elements: [
             {
                 tag: 'plain_text',
-                content: `时间: ${timeStr}`
-            }
-        ]
+                content: `时间: ${timeStr}`,
+            },
+        ],
     });
 
     const card = {
@@ -76,21 +92,21 @@ export async function sendFeishuCard(title: string, markdownContent: string, col
             header: {
                 title: {
                     tag: 'plain_text',
-                    content: title
+                    content: title,
                 },
-                template: color
+                template: color,
             },
-            elements
-        }
+            elements,
+        },
     };
 
     try {
-        const res = await fetch(config.webhookUrl, {
+        const res = await fetch(webhookUrl, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(card)
+            body: JSON.stringify(card),
         });
-        const result = await res.json();
+        const result = (await res.json()) as { code?: number };
         if (result.code !== 0) {
             console.error('[Feishu] Error:', result);
             return false;
@@ -104,7 +120,7 @@ export async function sendFeishuCard(title: string, markdownContent: string, col
 
 // ==================== 企业微信 ====================
 
-interface WecomConfig {
+export interface WecomConfig {
     webhookUrl: string;
     enabled: boolean;
     notifyLow: boolean;
@@ -115,8 +131,10 @@ interface WecomConfig {
 }
 
 export function getWecomConfig(): WecomConfig {
-    const settings = db.prepare("SELECT key, value FROM settings WHERE key LIKE 'wecom_%'").all() as { key: string, value: string }[];
-    const config: any = {};
+    const settings = db
+        .prepare("SELECT key, value FROM settings WHERE key LIKE 'wecom_%'")
+        .all() as { key: string; value: string }[];
+    const config: Record<string, string> = {};
     for (const s of settings) {
         config[s.key] = s.value;
     }
@@ -127,13 +145,21 @@ export function getWecomConfig(): WecomConfig {
         notifyReplacement: config.wecom_notify_replacement !== '0',
         notifyDaily: config.wecom_notify_daily === '1',
         dailyTime: config.wecom_daily_time || '09:00',
-        footerUrl: config.wecom_footer_url || ''
+        footerUrl: config.wecom_footer_url || '',
     };
 }
 
-export async function sendWecomMessage(title: string, markdownContent: string) {
+export async function sendWecomMessage(
+    title: string,
+    markdownContent: string,
+    options?: NotificationSendOptions
+): Promise<boolean> {
     const config = getWecomConfig();
-    if (!config.enabled || !config.webhookUrl) {
+    const webhookUrl = options?.webhookUrlOverride?.trim() || config.webhookUrl;
+    const footerUrl =
+        options?.footerUrlOverride !== undefined ? options.footerUrlOverride.trim() : config.footerUrl;
+
+    if ((!config.enabled && !options?.forceSend) || !webhookUrl) {
         console.log('[Wecom] Disabled or no webhook URL');
         return false;
     }
@@ -141,25 +167,24 @@ export async function sendWecomMessage(title: string, markdownContent: string) {
     const timeStr = formatBeijingDateTime();
 
     let content = `### ${title}\n${markdownContent}\n> 时间: ${timeStr}`;
-
-    if (config.footerUrl) {
-        content += `\n> [🔗 查看详情](${config.footerUrl})`;
+    if (footerUrl) {
+        content += `\n> [🔗 查看详情](${footerUrl})`;
     }
 
     const payload = {
         msgtype: 'markdown',
         markdown: {
-            content
-        }
+            content,
+        },
     };
 
     try {
-        const res = await fetch(config.webhookUrl, {
+        const res = await fetch(webhookUrl, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(payload)
+            body: JSON.stringify(payload),
         });
-        const result = await res.json();
+        const result = (await res.json()) as { errcode?: number };
         if (result.errcode !== 0) {
             console.error('[Wecom] Error:', result);
             return false;

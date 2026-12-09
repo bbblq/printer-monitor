@@ -17,6 +17,7 @@ export interface PrinterInfo {
     ip: string;
     status: string;
     is_online: number;
+    last_updated?: string | null;
 }
 
 export interface SupplyInfo {
@@ -25,12 +26,17 @@ export interface SupplyInfo {
     level: number;
     max_capacity: number;
     percent: number;
+    supply_type?: string | null;
+    is_binary?: number;
 }
 
 type SupplyRow = {
+    printer_id: number;
     color: string;
     level: number;
     max_capacity: number;
+    supply_type?: string | null;
+    is_binary?: number;
 };
 
 export interface ReplacementInfo {
@@ -40,6 +46,7 @@ export interface ReplacementInfo {
     printer_location: string | null;
     color: string;
     level: number;
+    source: 'auto' | 'manual';
     replaced_at: string;
     recorded_at: string;
 }
@@ -54,7 +61,8 @@ export function getAllPrinters(): PrinterInfo[] {
             p.location,
             p.ip,
             COALESCE(s.status, 'Unknown') as status,
-            COALESCE(s.is_online, 0) as is_online
+            COALESCE(s.is_online, 0) as is_online,
+            s.last_updated
         FROM printers p
         LEFT JOIN printer_status s ON p.id = s.printer_id
         ORDER BY p.display_order ASC, p.id ASC
@@ -62,23 +70,20 @@ export function getAllPrinters(): PrinterInfo[] {
 }
 
 export function getAllSupplies(): SupplyInfo[] {
-    const printers = db.prepare('SELECT id FROM printers').all() as { id: number }[];
-    const supplies: SupplyInfo[] = [];
-
-    for (const p of printers) {
-        const rows = db.prepare('SELECT * FROM supplies_current WHERE printer_id = ?').all(p.id) as SupplyRow[];
-        for (const row of rows) {
-            const percent = row.max_capacity > 0 ? Math.round((row.level / row.max_capacity) * 100) : 0;
-            supplies.push({
-                printer_id: p.id,
-                color: row.color,
-                level: row.level,
-                max_capacity: row.max_capacity,
-                percent,
-            });
-        }
-    }
-    return supplies;
+    const rows = db.prepare('SELECT * FROM supplies_current').all() as SupplyRow[];
+    return rows.map((row) => {
+        const rawPercent = row.max_capacity > 0 ? Math.round((row.level / row.max_capacity) * 100) : 0;
+        const percent = Math.max(0, Math.min(100, rawPercent));
+        return {
+            printer_id: row.printer_id,
+            color: row.color,
+            level: row.level,
+            max_capacity: row.max_capacity,
+            percent,
+            supply_type: row.supply_type,
+            is_binary: row.is_binary,
+        };
+    });
 }
 
 export function getReplacementsByMonth(): ReplacementInfo[] {
@@ -88,9 +93,8 @@ export function getReplacementsByMonth(): ReplacementInfo[] {
         SELECT h.*, ${printerDisplayNameSql('p')} as printer_name, p.location as printer_location
         FROM supplies_history h
         JOIN printers p ON h.printer_id = p.id
-        WHERE h.source = 'auto'
-            AND COALESCE(h.replaced_at, h.recorded_at) >= ?
-            AND COALESCE(h.replaced_at, h.recorded_at) < ?
+        WHERE COALESCE(h.replaced_at, h.recorded_at) >= ?
+          AND COALESCE(h.replaced_at, h.recorded_at) < ?
         ORDER BY COALESCE(h.replaced_at, h.recorded_at) DESC
     `).all(range.start, range.end) as ReplacementInfo[];
 }
@@ -102,9 +106,8 @@ export function getReplacementsByYear(): ReplacementInfo[] {
         SELECT h.*, ${printerDisplayNameSql('p')} as printer_name, p.location as printer_location
         FROM supplies_history h
         JOIN printers p ON h.printer_id = p.id
-        WHERE h.source = 'auto'
-            AND COALESCE(h.replaced_at, h.recorded_at) >= ?
-            AND COALESCE(h.replaced_at, h.recorded_at) < ?
+        WHERE COALESCE(h.replaced_at, h.recorded_at) >= ?
+          AND COALESCE(h.replaced_at, h.recorded_at) < ?
         ORDER BY COALESCE(h.replaced_at, h.recorded_at) DESC
     `).all(range.start, range.end) as ReplacementInfo[];
 }
@@ -127,25 +130,31 @@ export function generateDailyReport(): string {
 
     const monthReplacements = getReplacementsByMonth();
 
-    // 耗材不足或耗尽（10%及以下）。废粉盒的 0% 表示空盒，不属于耗材耗尽。
-    const lowSupplies = supplies.filter(s =>
-        normalizeColorName(s.color) !== '废粉盒' &&
-        s.percent >= 0 &&
-        s.percent <= 10
-    );
+    // 耗材不足或耗尽（10% 及以下），排除废粉盒与维护组件
+    const lowSupplies = supplies.filter((s) => {
+        if (s.supply_type === 'waste' || s.supply_type === 'other') return false;
+        if (normalizeColorName(s.color) === '废粉盒') return false;
+        return s.percent >= 0 && s.percent <= 10;
+    });
 
-    // 打印机状态统计
-    const onlinePrinters = printers.filter(p => p.is_online === 1);
-    const offlinePrinters = printers.filter(p => p.is_online === 0);
+    const onlinePrinters = printers.filter((p) => p.is_online === 1);
+    const offlinePrinters = printers.filter((p) => p.is_online === 0);
+    const faultPrinters = onlinePrinters.filter(
+        (p) => p.status && p.status !== 'Running' && p.status !== 'Unknown'
+    );
 
     let report = `**🗓️ 日报时间**: ${today}\n\n`;
 
-    // 打印机状态概览
     report += `**🔹 设备状态**\n`;
     report += `总计: ${printers.length} 台 | 🟢 在线: ${onlinePrinters.length} | 🔴 离线: ${offlinePrinters.length}\n`;
     if (offlinePrinters.length > 0) {
-        offlinePrinters.forEach(p => {
-            report += `  - ${formatPrinterLabel(p)}\n`;
+        offlinePrinters.forEach((p) => {
+            report += `  - [离线] ${formatPrinterLabel(p)}\n`;
+        });
+    }
+    if (faultPrinters.length > 0) {
+        faultPrinters.forEach((p) => {
+            report += `  - [${p.status}] ${formatPrinterLabel(p)}\n`;
         });
     }
 
@@ -155,7 +164,11 @@ export function generateDailyReport(): string {
     } else {
         for (const r of monthReplacements) {
             const displayDate = r.replaced_at || r.recorded_at;
-            report += `- ${formatDbTimestampAsBeijingMonthDayTime(displayDate)} ${formatPrinterLabel({ name: r.printer_name, location: r.printer_location })} ${r.color}\n`;
+            const srcTag = r.source === 'manual' ? '[手动]' : '';
+            report += `- ${formatDbTimestampAsBeijingMonthDayTime(displayDate)} ${formatPrinterLabel({
+                name: r.printer_name,
+                location: r.printer_location,
+            })} ${normalizeColorName(r.color)} ${srcTag}\n`;
         }
     }
 
@@ -164,10 +177,12 @@ export function generateDailyReport(): string {
         report += `(全部正常)\n`;
     } else {
         for (const s of lowSupplies) {
-            const printer = printers.find(p => p.id === s.printer_id);
+            const printer = printers.find((p) => p.id === s.printer_id);
             const emoji = s.percent <= 5 ? '🔴' : '🟡';
             const status = s.percent === 0 ? '**已耗尽 (0%)**' : `**${s.percent}%**`;
-            report += `${emoji} ${printer ? formatPrinterLabel(printer) : '未知打印机'} ${s.color} ${status}\n`;
+            report += `${emoji} ${printer ? formatPrinterLabel(printer) : '未知打印机'} ${normalizeColorName(
+                s.color
+            )} ${status}\n`;
         }
     }
 
@@ -184,7 +199,7 @@ export function generateAlertMessage(
 
     const content = `打印机: ${printer.name}
 位置: ${printer.location}
-耗材: ${supply.color}
+耗材: ${normalizeColorName(supply.color)}
 剩余: ${supply.percent}%
 状态: ${status}
 型号: ${printer.brand} ${printer.model}`;
@@ -200,7 +215,7 @@ export function generateReplacementMessage(
 ): { title: string; content: string } {
     const content = `打印机: ${printer.name}
 位置: ${printer.location}
-耗材: ${supply.color}
+耗材: ${normalizeColorName(supply.color)}
 用量: ${oldPercent.toFixed(0)}% → ${newPercent.toFixed(0)}%
 型号: ${printer.brand} ${printer.model}`;
     return { title: '🔄 耗材更换', content };

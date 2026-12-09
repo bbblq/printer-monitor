@@ -1,46 +1,62 @@
 import { NextResponse } from 'next/server';
-import { getAllPrinters, addPrinter, getPrinterSupplies } from '@/lib/printerService';
+import { getAllPrinters, addPrinter, getAllSuppliesMap } from '@/lib/printerService';
 import { initializeApp } from '@/lib/init';
-
-function isValidIP(ip: string): boolean {
-    const ipv4Regex = /^(?:(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)$/;
-    return ipv4Regex.test(ip);
-}
-
-// Ensure initialization runs on first access
-let initialized = false;
+import { requireAdmin } from '@/lib/auth';
+import { isValidIPv4 } from '@/lib/validation';
 
 export async function GET() {
-    if (!initialized) {
-        initializeApp();
-        initialized = true;
-    }
+    initializeApp();
 
     const printers = getAllPrinters();
-    const result = printers.map(p => ({
+    const suppliesMap = getAllSuppliesMap();
+    const result = printers.map((p) => ({
         ...p,
-        supplies: getPrinterSupplies(p.id)
+        supplies: suppliesMap.get(p.id) || [],
     }));
     return NextResponse.json(result);
 }
 
 export async function POST(request: Request) {
-    const body = await request.json();
-    const { name, brand, model, ip, location, consumable_model, driver_url } = body;
-
-    if (!ip || !brand) {
-        return NextResponse.json({ error: '缺少必填字段' }, { status: 400 });
-    }
-
-    if (!isValidIP(ip)) {
-        return NextResponse.json({ error: 'IP地址格式无效' }, { status: 400 });
-    }
+    const unauthorized = requireAdmin(request);
+    if (unauthorized) return unauthorized;
 
     try {
-        addPrinter({ name, brand, model, ip, location, consumable_model, driver_url });
+        const body = (await request.json()) as {
+            name?: string;
+            brand?: string;
+            model?: string;
+            ip?: string;
+            location?: string;
+            consumable_model?: string;
+            driver_url?: string;
+        };
+
+        const ip = body.ip?.trim() || '';
+        const brand = body.brand?.trim() || '';
+
+        if (!ip || !brand) {
+            return NextResponse.json({ error: '缺少必填字段（品牌和 IP 地址）' }, { status: 400 });
+        }
+
+        if (!isValidIPv4(ip)) {
+            return NextResponse.json({ error: 'IP 地址格式无效' }, { status: 400 });
+        }
+
+        addPrinter({
+            name: body.name?.trim(),
+            brand,
+            model: body.model?.trim(),
+            ip,
+            location: body.location?.trim(),
+            consumable_model: body.consumable_model?.trim(),
+            driver_url: body.driver_url?.trim(),
+        });
         return NextResponse.json({ success: true });
     } catch (e: unknown) {
-        const message = e instanceof Error ? e.message : 'Failed to add printer';
+        const message = e instanceof Error ? e.message : '添加打印机失败';
+        if (message.includes('UNIQUE') || message.includes('SQLITE_CONSTRAINT')) {
+            return NextResponse.json({ error: '该 IP 地址已存在，请勿重复添加' }, { status: 409 });
+        }
         return NextResponse.json({ error: message }, { status: 500 });
     }
 }

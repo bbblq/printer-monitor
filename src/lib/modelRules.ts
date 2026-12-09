@@ -1,28 +1,32 @@
 import db from './db';
 
+export type ModelRuleQuirks = {
+  invalid_value_mapping?: {
+    some_remaining?: number;
+    unknown?: number;
+    other?: number;
+  };
+  use_private_mib?: boolean;
+  private_mib_oid?: string;
+  force_level_on_error?: {
+    no_toner?: number;
+    low_toner?: number;
+  };
+};
+
 export type ModelRule = {
   id: number;
   name: string;
-  brand?: string;
+  brand?: string | null;
   model_pattern: string;
   priority: number;
-  quirks: {
-    invalid_value_mapping?: {
-      some_remaining?: number;
-      unknown?: number;
-      other?: number;
-    };
-    use_private_mib?: boolean;
-    private_mib_oid?: string;
-    force_level_on_error?: {
-      no_toner?: number;
-      low_toner?: number;
-    };
-  };
+  quirks: ModelRuleQuirks;
   enabled: number;
   created_at: string;
   updated_at: string;
 };
+
+type ModelRuleRow = Omit<ModelRule, 'quirks'> & { quirks: string };
 
 const DEFAULT_RULES: Omit<ModelRule, 'id' | 'created_at' | 'updated_at'>[] = [
   {
@@ -34,9 +38,9 @@ const DEFAULT_RULES: Omit<ModelRule, 'id' | 'created_at' | 'updated_at'>[] = [
       use_private_mib: true,
       private_mib_oid: '1.3.6.1.4.1.367.3.2.1.2.24.1.1',
       invalid_value_mapping: {
-        some_remaining: 100,  // -3 表示有剩余但无法测量，显示100%表示"有墨"
-        unknown: 50,          // -2 表示未知
-        other: 0,             // -1 表示其他情况
+        some_remaining: 100, // -3 表示有剩余但无法测量，显示 100% 表示“正常/有墨”
+        unknown: 50,         // -2 表示未知
+        other: 0,            // -1 表示其他情况
       },
     },
     enabled: 1,
@@ -70,27 +74,13 @@ const DEFAULT_RULES: Omit<ModelRule, 'id' | 'created_at' | 'updated_at'>[] = [
 ];
 
 export function initModelRulesTable() {
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS model_rules (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      name TEXT NOT NULL,
-      brand TEXT,
-      model_pattern TEXT NOT NULL,
-      priority INTEGER DEFAULT 10,
-      quirks TEXT NOT NULL,
-      enabled INTEGER DEFAULT 1,
-      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
-    )
-  `);
-
   const count = (db.prepare('SELECT count(*) as c FROM model_rules').get() as { c: number }).c;
   if (count === 0) {
     const insert = db.prepare(`
       INSERT INTO model_rules (name, brand, model_pattern, priority, quirks, enabled)
       VALUES (?, ?, ?, ?, ?, ?)
     `);
-    const insertMany = db.transaction((rules) => {
+    const insertMany = db.transaction((rules: typeof DEFAULT_RULES) => {
       for (const r of rules) {
         insert.run(r.name, r.brand || null, r.model_pattern, r.priority, JSON.stringify(r.quirks), r.enabled);
       }
@@ -100,19 +90,19 @@ export function initModelRulesTable() {
 }
 
 export function getAllRules(): ModelRule[] {
-  const rows = db.prepare('SELECT * FROM model_rules WHERE enabled = 1 ORDER BY priority DESC').all() as any[];
+  const rows = db.prepare('SELECT * FROM model_rules WHERE enabled = 1 ORDER BY priority DESC').all() as ModelRuleRow[];
   return rows.map(r => ({
     ...r,
-    quirks: JSON.parse(r.quirks),
+    quirks: JSON.parse(r.quirks) as ModelRuleQuirks,
   }));
 }
 
 export function getMatchingRule(sysDescr: string): ModelRule | null {
-  const rules = db.prepare('SELECT * FROM model_rules WHERE enabled = 1 ORDER BY priority DESC').all() as any[];
+  const rules = db.prepare('SELECT * FROM model_rules WHERE enabled = 1 ORDER BY priority DESC').all() as ModelRuleRow[];
   const lowerDescr = sysDescr.toLowerCase();
 
   for (const row of rules) {
-    const quirks = JSON.parse(row.quirks);
+    const quirks = JSON.parse(row.quirks) as ModelRuleQuirks;
     const { brand, model_pattern } = row;
 
     if (brand && !lowerDescr.includes(brand.toLowerCase())) {
@@ -124,7 +114,8 @@ export function getMatchingRule(sysDescr: string): ModelRule | null {
       return { ...row, quirks };
     }
     if (pattern.includes('*')) {
-      const regex = new RegExp(pattern.replace(/\*/g, '.*'));
+      const escaped = pattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
+      const regex = new RegExp(escaped);
       if (regex.test(lowerDescr)) {
         return { ...row, quirks };
       }
@@ -151,10 +142,10 @@ export function addRule(rule: Omit<ModelRule, 'id' | 'created_at' | 'updated_at'
 
 export function updateRule(id: number, rule: Partial<Omit<ModelRule, 'id' | 'created_at' | 'updated_at'>>) {
   const updates: string[] = [];
-  const values: any[] = [];
+  const values: Array<string | number | null> = [];
 
   if (rule.name !== undefined) { updates.push('name = ?'); values.push(rule.name); }
-  if (rule.brand !== undefined) { updates.push('brand = ?'); values.push(rule.brand); }
+  if (rule.brand !== undefined) { updates.push('brand = ?'); values.push(rule.brand ?? null); }
   if (rule.model_pattern !== undefined) { updates.push('model_pattern = ?'); values.push(rule.model_pattern); }
   if (rule.priority !== undefined) { updates.push('priority = ?'); values.push(rule.priority); }
   if (rule.quirks !== undefined) { updates.push('quirks = ?'); values.push(JSON.stringify(rule.quirks)); }

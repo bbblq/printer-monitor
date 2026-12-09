@@ -1,27 +1,26 @@
 @import "tailwindcss";
 
 :root {
-  --background: #f8fafc;
+  --background: #f1f5f9;
   --foreground: #0f172a;
 }
 
-.grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
-  gap: 1rem;
+html {
+  scroll-behavior: smooth;
 }
 
 body {
   background-color: var(--background);
   color: var(--foreground);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
 }
 
-/* 隐藏 Next.js 开发环境的错误指示器 */
+/* 隐藏 Next.js 开发环境的浮层指示器 */
 nextjs-portal {
   display: none !important;
 }
 
-/* 隐藏所有 Next.js 开发工具悬浮按钮 */
 [data-nextjs-dialog-overlay],
 [data-nextjs-toast],
 button[data-nextjs-errors-dialog-left-right-close-button] {

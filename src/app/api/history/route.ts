@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { reorderPrinters, getReplacementHistory, addReplacementHistory, deleteReplacementHistory } from '@/lib/printerService';
+import { requireAdmin } from '@/lib/auth';
 
 export async function GET(request: Request) {
     const { searchParams } = new URL(request.url);
@@ -9,48 +10,68 @@ export async function GET(request: Request) {
         return NextResponse.json({ error: 'Printer ID required' }, { status: 400 });
     }
 
-    const history = getReplacementHistory(parseInt(printerId));
+    const history = getReplacementHistory(parseInt(printerId, 10));
     return NextResponse.json(history);
 }
 
 export async function POST(request: Request) {
-    // Determine action from URL or body?
-    // Let's assume standard POST is for "Add History" OR "Reorder" based on body content.
-    // Or we can verify route handling. 
-    // Wait, simpler to have separate routes if actions differ significantly, but for now we can check body.
+    const unauthorized = requireAdmin(request);
+    if (unauthorized) return unauthorized;
 
-    // Actually, reorder is global, history is per printer or global.
-    // Let's check if it's a history addition or reorder.
+    try {
+        const body = (await request.json()) as {
+            action?: string;
+            orderedIds?: number[];
+            printerId?: number;
+            color?: string;
+            remark?: string;
+            level?: number;
+            maxCapacity?: number;
+            source?: 'auto' | 'manual';
+            replacedAt?: string;
+        };
 
-    const body = await request.json();
-
-    if (body.action === 'reorder') {
-        const { orderedIds } = body;
-        if (!Array.isArray(orderedIds)) {
-            return NextResponse.json({ error: 'Invalid data' }, { status: 400 });
+        if (body.action === 'reorder') {
+            if (!Array.isArray(body.orderedIds)) {
+                return NextResponse.json({ error: 'Invalid data' }, { status: 400 });
+            }
+            reorderPrinters(body.orderedIds);
+            return NextResponse.json({ success: true });
         }
-        reorderPrinters(orderedIds);
-        return NextResponse.json({ success: true });
+
+        if (body.action === 'add_history') {
+            const { printerId, color, remark, level, maxCapacity, source, replacedAt } = body;
+            if (!printerId || !color) {
+                return NextResponse.json({ error: '缺少必填字段' }, { status: 400 });
+            }
+            addReplacementHistory(
+                printerId,
+                color,
+                remark || '',
+                level ?? 100,
+                maxCapacity ?? 100,
+                source || 'manual',
+                replacedAt
+            );
+            return NextResponse.json({ success: true });
+        }
+
+        return NextResponse.json({ error: '无效操作' }, { status: 400 });
+    } catch (e: unknown) {
+        const message = e instanceof Error ? e.message : '操作失败';
+        return NextResponse.json({ error: message }, { status: 500 });
     }
-
-    if (body.action === 'add_history') {
-        const { printerId, color, remark, level, maxCapacity, source, replacedAt } = body;
-        addReplacementHistory(printerId, color, remark, level, maxCapacity, source, replacedAt);
-        return NextResponse.json({ success: true });
-    }
-
-    // Default to handling basic "history add" if fields match?
-    // Let's stick to the action check above.
-
-    return NextResponse.json({ error: 'Invalid action' }, { status: 400 });
 }
 
 export async function DELETE(request: Request) {
+    const unauthorized = requireAdmin(request);
+    if (unauthorized) return unauthorized;
+
     const { searchParams } = new URL(request.url);
     const id = searchParams.get('id');
 
     if (!id) return NextResponse.json({ error: 'ID required' }, { status: 400 });
 
-    deleteReplacementHistory(parseInt(id));
+    deleteReplacementHistory(parseInt(id, 10));
     return NextResponse.json({ success: true });
 }

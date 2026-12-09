@@ -9,12 +9,14 @@ export async function GET() {
             return acc;
         }, {} as Record<string, string>);
 
-        // Return only public settings
         return NextResponse.json({
             system_title: settings['system_title'] || 'Printer Monitor',
             system_logo: settings['system_logo'] || '',
+            timezone: settings['timezone'] || 'Asia/Shanghai',
+            refresh_interval: settings['refresh_interval'] || '15',
         });
-    } catch (e: any) {
-        return NextResponse.json({ error: e.message }, { status: 500 });
+    } catch (e: unknown) {
+        const message = e instanceof Error ? e.message : 'Failed to load settings';
+        return NextResponse.json({ error: message }, { status: 500 });
     }
 }
